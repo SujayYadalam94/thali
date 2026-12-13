@@ -2,6 +2,7 @@
 import * as db from './db.js';
 import { dayKey, HOUR } from './util.js';
 
+export const VERSION = 2;
 const KEY = 'thali.settings';
 const DEFAULTS = {
   target: 2000, fastHours: 16,

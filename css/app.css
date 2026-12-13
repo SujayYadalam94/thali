@@ -185,12 +185,20 @@ details[open] { display: flex; flex-direction: column; gap: 12px; }
 .suggest { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .status:empty { display: none; }
 .busy { display: flex; align-items: center; gap: 10px; color: var(--ink2); }
+.busy .secs { margin-left: auto; font-variant-numeric: tabular-nums; }
+.log { font-size: 13px; color: var(--ink2); }
+.log ol { padding-left: 20px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.version { text-align: center; }
 .spinner {
   width: 18px; height: 18px; border-radius: 50%; flex: none;
   border: 2px solid var(--hair); border-top-color: var(--accent); animation: spin .8s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } .ring-fill { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .busy .secs { margin-left: auto; font-variant-numeric: tabular-nums; }
+.log { font-size: 13px; color: var(--ink2); }
+.log ol { padding-left: 20px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.version { text-align: center; }
+.spinner { animation-duration: 2.4s; } .ring-fill { transition: none; } }
 
 /* Meal editor */
 .items { display: flex; flex-direction: column; gap: 8px; }

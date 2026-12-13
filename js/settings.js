@@ -1,6 +1,6 @@
 // Settings: calorie target, Gemini key, backup.
 import { h, fmt, dayKey } from './util.js';
-import { settings, saveSettings, exportAll, importAll, wipe } from './store.js';
+import { settings, saveSettings, exportAll, importAll, wipe, VERSION } from './store.js';
 import { rerender, toast } from './ui.js';
 import { testConnection, explain, DEFAULT_MODELS } from './gemini.js';
 import { banner } from './today.js';
@@ -50,15 +50,22 @@ export async function render() {
     saveSettings({ apiKey: k });
     if (!k) { status.replaceChildren(banner('warn', 'No key entered', 'Paste your key above first.')); return; }
     testBtn.disabled = true;
-    status.replaceChildren(h('p', { class: 'busy' }, h('span', { class: 'spinner' }), 'Checking with Google…'));
+    const step = h('span', null, 'Checking with Google…'), secs = h('span', { class: 'secs' });
+    const t0 = Date.now();
+    const timer = setInterval(() => { secs.textContent = `${Math.round((Date.now() - t0) / 1000)}s`; }, 1000);
+    status.replaceChildren(h('p', { class: 'busy' }, h('span', { class: 'spinner' }), step, secs));
     try {
-      const r = await testConnection(k, settings.model);
+      const r = await testConnection(k, settings.model, (text) => { step.textContent = text; });
       saveSettings({ model: r.model, apiMode: r.mode, models: r.models });
       await rerender();
       toast(`Connected · using ${r.model}`);
     } catch (e) {
-      status.replaceChildren(banner('crit', 'Not working yet', explain(e)));
+      status.replaceChildren(banner('crit', 'Not working yet', explain(e)),
+        e.log?.length ? h('details', { class: 'log', open: true }, h('summary', null, 'What was tried'),
+          h('ol', null, e.log.map((l) => h('li', null, `${l.model} · ${l.mode} · ${l.secs}s · ${l.outcome}`)))) : null);
       testBtn.disabled = false;
+    } finally {
+      clearInterval(timer);
     }
   });
 
@@ -113,6 +120,7 @@ export async function render() {
       h('button', { class: 'btn ghost danger', onclick: async () => {
         if (!confirm('Delete all meals, saved foods and fasts from this phone? This cannot be undone.')) return;
         await wipe(); toast('All data deleted'); rerender();
-      } }, 'Delete all data')));
+      } }, 'Delete all data')),
+    h('p', { class: 'hint version' }, `Thali version ${VERSION}`));
   return { el };
 }

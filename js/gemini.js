@@ -1,7 +1,6 @@
 // Gemini client. Calls Google directly from the browser with the user's own key.
 // Primary: Interactions API. Fallback: the older generateContent API.
 const BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const API_REVISION = '2026-05-20';
 
 export const DEFAULT_MODELS = [
   'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite',
@@ -80,15 +79,16 @@ function kindOf(status, text) {
   return 'other';
 }
 
-async function call(url, { key, body, headers = {}, method = 'POST' }) {
+async function call(url, { key, body, method = 'POST', timeout = 45000 }) {
   if (navigator.onLine === false) throw new GeminiError('network', 'You appear to be offline.');
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 90000);
+  const timer = setTimeout(() => ctl.abort(), timeout);
   let res;
   try {
     res = await fetch(url, {
       method,
-      headers: { 'x-goog-api-key': key, ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+      // Only these two headers: Google's CORS preflight rejects others (Api-Revision included).
+      headers: { 'x-goog-api-key': key, ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       signal: ctl.signal,
     });
@@ -116,21 +116,16 @@ function userText(note, hasImage) {
   return `Estimate the calories in this meal. There is no photo; the user describes it as: ${n}`;
 }
 
-async function viaInteractions({ key, model, imageB64, mime, note }) {
+async function viaInteractions({ key, model, imageB64, mime, note, timeout, lean }) {
   const input = [{ type: 'text', text: userText(note, !!imageB64) }];
   if (imageB64) input.push({ type: 'image', data: imageB64, mime_type: mime || 'image/jpeg' });
   const body = {
     model, input, system_instruction: SYSTEM, store: false,
     response_format: { type: 'text', mime_type: 'application/json', schema: SCHEMA },
   };
-  let j;
-  try {
-    j = await call(`${BASE}/interactions`, { key, body, headers: { 'Api-Revision': API_REVISION } });
-  } catch (e) {
-    // A browser may refuse the extra header at preflight; retry once without it.
-    if (e.kind !== 'network' || e.timeout || navigator.onLine === false) throw e;
-    j = await call(`${BASE}/interactions`, { key, body });
-  }
+  // Light reasoning keeps answers to a few seconds; the default can take far longer.
+  if (lean) body.generation_config = { thinking_level: 'low' };
+  const j = await call(`${BASE}/interactions`, { key, body, timeout });
   if (j.status === 'failed' || j.status === 'cancelled') {
     throw new GeminiError('other', j.error?.message || 'Gemini could not complete the request.');
   }
@@ -154,16 +149,14 @@ const upperTypes = (s) => {
   return o;
 };
 
-async function viaGenerate({ key, model, imageB64, mime, note }) {
+async function viaGenerate({ key, model, imageB64, mime, note, timeout, lean }) {
   const parts = [{ text: userText(note, !!imageB64) }];
   if (imageB64) parts.push({ inlineData: { mimeType: mime || 'image/jpeg', data: imageB64 } });
+  const generationConfig = { responseMimeType: 'application/json', responseSchema: upperTypes(SCHEMA) };
+  if (lean) generationConfig.thinkingConfig = { thinkingLevel: 'low' };
   const j = await call(`${BASE}/models/${encodeURIComponent(model)}:generateContent`, {
-    key,
-    body: {
-      systemInstruction: { parts: [{ text: SYSTEM }] },
-      contents: [{ role: 'user', parts }],
-      generationConfig: { responseMimeType: 'application/json', responseSchema: upperTypes(SCHEMA) },
-    },
+    key, timeout,
+    body: { systemInstruction: { parts: [{ text: SYSTEM }] }, contents: [{ role: 'user', parts }], generationConfig },
   });
   const cand = j.candidates?.[0];
   if (!cand) throw new GeminiError('other', j.promptFeedback?.blockReason ? 'Gemini declined this image.' : 'Gemini returned nothing.');
@@ -200,24 +193,39 @@ function parseResult(text) {
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Ask for light reasoning; if the model rejects that setting, ask again without it.
+async function lean(run, args) {
+  try { return await run({ ...args, lean: true }); } catch (e) {
+    if (e.kind === 'other' && e.status === 400) return run({ ...args, lean: false });
+    throw e;
+  }
+}
+
 /**
  * Estimate a meal from a photo and/or a note.
  * Returns { result, mode } where mode is the API flavour that worked.
+ * opts: { timeout (ms per request), retry (retry once on 5xx), log (array that collects each attempt) }
  */
-export async function estimate({ imageB64, mime, note }, { apiKey, model, apiMode }) {
+export async function estimate({ imageB64, mime, note }, { apiKey, model, apiMode }, opts = {}) {
   if (!apiKey) throw new GeminiError('key', 'No API key set.');
-  const args = { key: apiKey, model, imageB64, mime, note };
+  const { timeout = 45000, retry = true, log } = opts;
+  const args = { key: apiKey, model, imageB64, mime, note, timeout };
   const modes = apiMode === 'generate' ? ['generate', 'interactions'] : ['interactions', 'generate'];
   let last;
   for (const mode of modes) {
     const run = mode === 'interactions' ? viaInteractions : viaGenerate;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
+      const t0 = Date.now();
+      const note1 = (outcome) => log?.push({ model, mode, secs: ((Date.now() - t0) / 1000).toFixed(1), outcome });
       try {
-        return { result: parseResult(await run(args)), mode };
+        const result = parseResult(await lean(run, args));
+        note1('ok');
+        return { result, mode };
       } catch (e) {
         last = e;
+        note1(e.timeout ? 'no answer (timed out)' : `${e.status || e.kind}: ${e.message}`.slice(0, 160));
         // Same key, same quota on either API: no point trying the other one.
-        if (['key', 'quota', 'forbidden'].includes(e.kind) || e.timeout || navigator.onLine === false) throw e;
+        if (['key', 'quota', 'forbidden'].includes(e.kind) || navigator.onLine === false) throw e;
         if (e.kind !== 'server') break;
         await wait(1500);
       }
@@ -227,8 +235,8 @@ export async function estimate({ imageB64, mime, note }, { apiKey, model, apiMod
 }
 
 /** Vision-capable text models from the account's model list, best guess first. */
-export async function listModels(apiKey) {
-  const j = await call(`${BASE}/models?pageSize=200`, { key: apiKey, method: 'GET' });
+export async function listModels(apiKey, timeout = 15000) {
+  const j = await call(`${BASE}/models?pageSize=200`, { key: apiKey, method: 'GET', timeout });
   const names = (j.models || [])
     .filter((m) => !m.supportedGenerationMethods || m.supportedGenerationMethods.includes('generateContent'))
     .map((m) => String(m.name || '').replace(/^models\//, ''))
@@ -237,26 +245,39 @@ export async function listModels(apiKey) {
   return [...new Set(names)].sort((a, b) => rank(a) - rank(b) || b.localeCompare(a));
 }
 
-/** Check the key end to end and settle on a model that works. */
-export async function testConnection(apiKey, preferred) {
+/**
+ * Check the key end to end and settle on a model that works.
+ * onStep(text) reports progress. On failure the error carries .log, one line per attempt.
+ */
+export async function testConnection(apiKey, preferred, onStep = () => {}) {
+  const log = [];
   let models = [];
-  try { models = await listModels(apiKey); } catch (e) {
-    if (['key', 'forbidden'].includes(e.kind)) throw e;
+  onStep('Checking your key…');
+  const t0 = Date.now();
+  try {
+    models = await listModels(apiKey);
+    log.push({ model: 'model list', mode: 'key check', secs: ((Date.now() - t0) / 1000).toFixed(1), outcome: `ok, ${models.length} usable models` });
+  } catch (e) {
+    log.push({ model: 'model list', mode: 'key check', secs: ((Date.now() - t0) / 1000).toFixed(1), outcome: e.timeout ? 'no answer (timed out)' : `${e.status || e.kind}: ${e.message}`.slice(0, 160) });
+    if (['key', 'forbidden'].includes(e.kind) || navigator.onLine === false) { e.log = log; throw e; }
   }
   const pool = models.length ? models : DEFAULT_MODELS;
-  const order = [...new Set([preferred, ...pool].filter(Boolean))].slice(0, 5);
+  const order = [...new Set([pool.includes(preferred) ? preferred : null, ...pool].filter(Boolean))].slice(0, 3);
   let last;
   for (const model of order) {
-    if (models.length && !models.includes(model)) continue;
+    onStep(`Key accepted. Trying ${model}…`);
     try {
-      const { mode } = await estimate({ note: '1 medium banana' }, { apiKey, model, apiMode: 'interactions' });
+      const { mode } = await estimate({ note: '1 medium banana' }, { apiKey, model, apiMode: 'interactions' }, { timeout: 25000, retry: false, log });
       return { model, mode, models: pool };
     } catch (e) {
       last = e;
-      if (['key', 'quota', 'forbidden', 'network'].includes(e.kind)) throw e;
+      if (['key', 'quota', 'forbidden'].includes(e.kind) || navigator.onLine === false) break;
+      if (log.filter((l) => /timed out/.test(l.outcome)).length >= 3) break;
     }
   }
-  throw last || new GeminiError('model', 'No usable Gemini model found for this key.');
+  last ||= new GeminiError('model', 'No usable Gemini model found for this key.');
+  last.log = log;
+  throw last;
 }
 
 /** Plain-language explanation of an error for the UI. */
@@ -266,7 +287,7 @@ export function explain(e) {
     case 'quota': return 'You have hit the free-tier limit for now. Wait a minute and try again; the daily limit resets at midnight Pacific time.';
     case 'forbidden': return `Google refused this key: ${e.message}`;
     case 'model': return 'That Gemini model is not available for your key. Run "Test connection" in Settings to pick one that is.';
-    case 'network': return `${e.message} Check your connection and try again.`;
+    case 'network': return e.timeout ? 'Gemini did not answer in time. Try again, or pick a different model in Settings.' : `${e.message} Check your connection and try again.`;
     case 'server': return 'Gemini is overloaded right now. Try again in a moment.';
     case 'parse': return 'Gemini gave an answer I could not read. Try again.';
     default: return `Gemini returned an error: ${e?.message || 'unknown'}`;
